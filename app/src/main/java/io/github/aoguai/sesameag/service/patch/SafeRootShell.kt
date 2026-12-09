@@ -12,6 +12,7 @@ import java.io.File
 internal class SafeRootShell : Shell {
     companion object {
         private const val TAG = "SafeRootShell"
+        private const val SU_PROBE_TIMEOUT_MS = 5_000L
     }
 
     override val TEST_TIMEOUT: Long = 20_000L
@@ -94,13 +95,13 @@ internal class SafeRootShell : Shell {
     /** Select once before migration; never retry a filesystem mutation on another su path. */
     internal fun streamingCommandFactory(): (String) -> Process {
         for (suPath in resolveSuCandidates()) {
-            val direct = runCatching { runSuWithArgs(suPath, "/system/bin/id -u") }.getOrNull()
+            val direct = runCatching { runSuWithArgs(suPath, "/system/bin/id -u", SU_PROBE_TIMEOUT_MS) }.getOrNull()
             if (direct?.isSuccess == true && direct.stdout.trim() == "0") {
                 return { command ->
                     ProcessBuilder(suPath, "-c", command).redirectError(File("/dev/null")).start()
                 }
             }
-            val interactive = runCatching { runSuInteractively(suPath, "/system/bin/id -u") }.getOrNull()
+            val interactive = runCatching { runSuInteractively(suPath, "/system/bin/id -u", SU_PROBE_TIMEOUT_MS) }.getOrNull()
             if (interactive?.isSuccess == true && interactive.stdout.trim() == "0") {
                 return { command ->
                     val process = ProcessBuilder(suPath).redirectError(File("/dev/null")).start()
@@ -143,16 +144,19 @@ internal class SafeRootShell : Shell {
         }
     }
 
-    private fun runSuWithArgs(suPath: String, command: String): ShellResult {
+    private fun runSuWithArgs(suPath: String, command: String, timeoutMillis: Long? = null): ShellResult {
         val process = Runtime.getRuntime().exec(arrayOf(suPath, "-c", command))
+        if (timeoutMillis != null && !process.waitFor(timeoutMillis, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+            process.destroyForcibly()
+            return ShellResult.error("su 探测超时：$suPath")
+        }
         val stdout = process.inputStream.bufferedReader().use { it.readText() }.trim()
         val stderr = process.errorStream.bufferedReader().use { it.readText() }.trim()
-        // 退出码必须等待子进程真正结束才能读取；这里是执行完成同步，没有固定睡眠时长。
-        val exitCode = process.waitFor()
+        val exitCode = if (timeoutMillis != null) process.exitValue() else process.waitFor()
         return ShellResult(stdout, stderr, exitCode)
     }
 
-    private fun runSuInteractively(suPath: String, command: String): ShellResult {
+    private fun runSuInteractively(suPath: String, command: String, timeoutMillis: Long? = null): ShellResult {
         var process: Process? = null
         var output: DataOutputStream? = null
         return try {
@@ -163,6 +167,12 @@ internal class SafeRootShell : Shell {
             output.writeBytes("exit\n")
             output.flush()
 
+            if (timeoutMillis != null &&
+                !process.waitFor(timeoutMillis, java.util.concurrent.TimeUnit.MILLISECONDS)
+            ) {
+                process.destroyForcibly()
+                return ShellResult.error("su 交互探测超时：$suPath")
+            }
             // 已写入 exit 后等待交互 shell 完成，以取得本次命令的真实退出码和输出。
             val exitCode = process.waitFor()
             val stdout = process.inputStream.bufferedReader().use { it.readText() }.trim()

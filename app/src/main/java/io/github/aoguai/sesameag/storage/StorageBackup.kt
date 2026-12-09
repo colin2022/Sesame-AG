@@ -128,7 +128,10 @@ object StorageBackup {
         PrivateStorage.requireReady()
         val snapshot = read(context, uri)
         try {
-            val result = CommandUtil.executeCommand(context, "am force-stop --user 0 ${General.PACKAGE_NAME} && printf stopped")
+            val result = CommandUtil.executeCommand(
+                context,
+                "am force-stop --user ${android.os.Process.myUid() / 100_000} ${General.PACKAGE_NAME} && printf stopped",
+            )
             check(result?.trim() == "stopped") { "无法停止目标应用，原配置未改变" }
             StoreAccess.installSnapshot(snapshot.directory)
             snapshot

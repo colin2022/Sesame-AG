@@ -21,6 +21,24 @@ import io.github.aoguai.sesameag.storage.StorageBackup
 object LegacyStorageMigration {
     private val operations = SerialTaskQueue()
     private fun work(context: Context) = File(context.noBackupFilesDir, "migration")
+
+    /** The clone runs as its own Android user; stopping user 0 would hit the wrong instance. */
+    private fun currentAndroidUser(): Int = android.os.Process.myUid() / 100_000
+
+    /** Emulated storage of this Android user: /storage/emulated/999 for a clone, not the primary 0. */
+    private fun externalStorageRoot(): File {
+        val scoped = File("/storage/emulated/${currentAndroidUser()}")
+        return if (scoped.isDirectory) scoped else android.os.Environment.getExternalStorageDirectory()
+    }
+
+    private suspend fun stopTarget(context: Context) {
+        val command = "am force-stop --user ${currentAndroidUser()} ${General.PACKAGE_NAME} && printf stopped"
+        val output = kotlinx.coroutines.withTimeoutOrNull(20_000L) {
+            CommandUtil.executeCommand(context, command)
+        } ?: throw IOException("停止目标应用超时，请检查 Root/Shizuku 是否可用")
+        check(output.trim() == "stopped") { "无法停止目标应用，请检查 Root/Shizuku 授权" }
+    }
+
     fun hasCleanup(context: Context) = File(work(context), "cleanup.json").isFile
 
     private fun quote(value: String) = "'" + value.replace("'", "'\\''") + "'"
@@ -34,15 +52,38 @@ object LegacyStorageMigration {
         fun <T> read(command: String, action: (java.io.InputStream) -> T): T {
             if (service != null) {
                 val descriptor = service.execute(command) ?: throw IOException("迁移读取通道未建立")
-                return android.os.ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { input ->
-                    action(input).also { descriptor.checkError() }
+                val timedOut = java.util.concurrent.atomic.AtomicBoolean(false)
+                val watchdogTask = watchdog.schedule({
+                    timedOut.set(true)
+                    runCatching { descriptor.close() }
+                }, COMMAND_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+                try {
+                    return android.os.ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { input ->
+                        action(input).also { descriptor.checkError() }
+                    }.also {
+                        if (timedOut.get()) throw IOException("迁移命令超时（${COMMAND_TIMEOUT_MS / 1000}s）：${command.take(120)}")
+                    }
+                } finally {
+                    watchdogTask.cancel(false)
                 }
             }
             val process = checkNotNull(startRoot) { "迁移 Root 通道未建立" }(command)
+            val timedOut = java.util.concurrent.atomic.AtomicBoolean(false)
+            val watchdogTask = watchdog.schedule({
+                timedOut.set(true)
+                process.destroyForcibly()
+            }, COMMAND_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
             try {
                 // 读完输出后仍需等待命令退出并核对退出码，避免把失败或未完成的迁移读取当成成功。
-                return process.inputStream.use(action).also { check(process.waitFor() == 0) { "旧目录读取或维护失败" } }
-            } finally { process.destroy() }
+                val result = process.inputStream.use(action)
+                if (timedOut.get()) throw IOException("迁移命令超时（${COMMAND_TIMEOUT_MS / 1000}s）：${command.take(120)}")
+                check(process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)) { "迁移命令未正常结束：${command.take(120)}" }
+                check(process.exitValue() == 0) { "旧目录读取或维护失败" }
+                return result
+            } finally {
+                watchdogTask.cancel(false)
+                process.destroy()
+            }
         }
         fun text(command: String): String = read(command) { it.bufferedReader(Charsets.UTF_8).readText() }
         fun copy(source: String, target: File) = read("cat -- ${quote(source)}") { StoreAccess.atomicWrite(target, it) }
@@ -57,6 +98,12 @@ object LegacyStorageMigration {
             runCatching { Shizuku.unbindUserService(serviceArgs, serviceConnection, true) }
         }
         companion object {
+            private const val COMMAND_TIMEOUT_MS = 10 * 60 * 1000L
+            private val watchdog: java.util.concurrent.ScheduledExecutorService =
+                java.util.concurrent.Executors.newSingleThreadScheduledExecutor { runnable ->
+                    Thread(runnable, "storage-migration-watchdog").apply { isDaemon = true }
+                }
+
             suspend fun connect(context: Context, shizuku: Boolean): Reader {
                 if (!shizuku) return Reader(startRoot = io.github.aoguai.sesameag.service.patch.SafeRootShell().streamingCommandFactory())
                 val result = kotlinx.coroutines.CompletableDeferred<IMigrationReader>()
@@ -85,7 +132,7 @@ object LegacyStorageMigration {
     }
 
     private fun roots(context: Context): List<Pair<File, String>> {
-        val external = android.os.Environment.getExternalStorageDirectory()
+        val external = externalStorageRoot()
         val target = try { context.packageManager.getApplicationInfo(General.PACKAGE_NAME, 0) }
         catch (_: android.content.pm.PackageManager.NameNotFoundException) { null }
         return listOfNotNull(
@@ -110,6 +157,7 @@ object LegacyStorageMigration {
     }
 
     private suspend fun connect(context: Context): Reader {
+        PrivateStorage.update(PrivateStorage.state.value.copy(message = "正在连接迁移执行器"))
         val status = CommandUtil.awaitServiceStatus(context) as? CommandUtil.ServiceStatus.Active
             ?: throw IOException("检查旧数据需要已授权的 Root 或 Root 模式 Shizuku")
         val reader = Reader.connect(context, status.type == "Shizuku")
@@ -126,8 +174,15 @@ object LegacyStorageMigration {
             try {
                 connect(context).use { reader ->
                     val diagnostics = File(context.filesDir, "logs/diagnostics").path
-                    val hasData = roots(context).any { (root, _) ->
-                        exists(reader, root) && reader.text("find ${quote(root.path)} -path ${quote(diagnostics)} -prune -o -type f -print").isNotEmpty()
+                    var hasData = false
+                    for ((root, _) in roots(context)) {
+                        PrivateStorage.update(PrivateStorage.state.value.copy(message = "正在检查旧目录：${root.name}"))
+                        if (exists(reader, root) &&
+                            reader.text("find ${quote(root.path)} -path ${quote(diagnostics)} -prune -o -type f -print").isNotEmpty()
+                        ) {
+                            hasData = true
+                            break
+                        }
                     }
                     if (hasData) {
                         PrivateStorage.update(PrivateStorage.State(message = "发现原有数据，可先导出备份再迁移"))
@@ -141,6 +196,7 @@ object LegacyStorageMigration {
                     }
                 }
             } catch (failure: Exception) {
+                android.util.Log.e("StorageMigration", "Inspect failed", failure)
                 PrivateStorage.update(PrivateStorage.State(message = failure.message ?: "无法检查原有数据，请授权后重试", needsInspection = true))
             }
         }
@@ -154,8 +210,8 @@ object LegacyStorageMigration {
             check(!PrivateStorage.isReady)
             val snapshot = StorageBackup.read(context, uri)
             try {
+                stopTarget(context)
                 connect(context).use { reader ->
-                    reader.text("am force-stop --user 0 ${General.PACKAGE_NAME}")
                     val cleanup = copyLegacy(context, reader, null)
                     StoreAccess.atomicWrite(File(work(context), "cleanup.json"), cleanup.toString().byteInputStream())
                     PrivateStorage.update(PrivateStorage.state.value.copy(cleanupPending = true))
@@ -177,17 +233,24 @@ object LegacyStorageMigration {
             PrivateStorage.update(PrivateStorage.State(busy = true, message = if (backupUri == null) "正在迁移配置与日志" else "正在导出原有数据备份"))
             val staging = File(work(context), "pending")
             try {
+                PrivateStorage.update(PrivateStorage.state.value.copy(message = "正在停止目标应用"))
+                stopTarget(context)
+                PrivateStorage.update(PrivateStorage.state.value.copy(message = "正在连接迁移执行器"))
                 connect(context).use { reader ->
-                    reader.text("am force-stop --user 0 ${General.PACKAGE_NAME}")
+                    PrivateStorage.update(PrivateStorage.state.value.copy(message = "正在读取旧目录"))
                     check(!PrivateStorage.root.exists()) { "私有目录未完成提交，请保留现场并处理后重试" }
                     check(!staging.exists() || staging.deleteRecursively())
                     check(staging.mkdirs())
-                    val manifest = copyLegacy(context, reader, staging)
+                    val manifest = copyLegacy(context, reader, staging) { message ->
+                        PrivateStorage.update(PrivateStorage.state.value.copy(message = message))
+                    }
                     if (backupUri != null) {
+                        PrivateStorage.update(PrivateStorage.state.value.copy(message = "正在生成备份文件"))
                         StorageBackup.exportDirectory(context, backupUri, staging)
                         check(staging.deleteRecursively()) { "备份已导出，无法清理迁移暂存文件" }
                         PrivateStorage.update(PrivateStorage.State(message = "备份已导出，可以继续迁移"))
                     } else {
+                        PrivateStorage.update(PrivateStorage.state.value.copy(message = "正在启用新配置目录"))
                         StorageBackup.validateAndRecover(staging)
                         StoreAccess.atomicWrite(File(work(context), "cleanup.json"), manifest.toString().byteInputStream())
                         PrivateStorage.update(PrivateStorage.state.value.copy(cleanupPending = true))
@@ -204,12 +267,19 @@ object LegacyStorageMigration {
         }
     }
 
-    private fun copyLegacy(context: Context, reader: Reader, staging: File?): JSONObject {
+    private fun copyLegacy(
+        context: Context,
+        reader: Reader,
+        staging: File?,
+        onProgress: ((String) -> Unit)? = null,
+    ): JSONObject {
         val roots = roots(context)
         val entries = JSONArray()
         val retainedDiagnostics = File(context.filesDir, "logs/diagnostics").path
-        roots.forEach { (source, prefix) ->
-            if (!exists(reader, source)) return@forEach
+        roots.forEachIndexed { rootIndex, pair ->
+            val (source, prefix) = pair
+            if (!exists(reader, source)) return@forEachIndexed
+            onProgress?.invoke("正在读取旧目录（${rootIndex + 1}/${roots.size}）：${source.name}")
             check(reader.text("test ! -L ${quote(source.path)} && find ${quote(source.path)} -type l -print").isBlank()) { "旧目录包含链接，请处理后重试：$source" }
             val directories = reader.text("find ${quote(source.path)} -path ${quote(retainedDiagnostics)} -prune -o -type d -print0")
                 .split('\u0000').filter { it.isNotEmpty() }
@@ -221,10 +291,11 @@ object LegacyStorageMigration {
             }
             val filesCommand = "find ${quote(source.path)} -path ${quote(retainedDiagnostics)} -prune -o -type f -print0"
             val names = reader.text(filesCommand).split('\u0000').filter { it.isNotEmpty() }
-            names.forEach { absolute ->
+            names.forEachIndexed { index, absolute ->
                 val relative = absolute.removePrefix(source.path + "/")
                 check(relative != absolute && relative.split('/').none { it == ".." || it.isEmpty() })
                 val targetName = if (prefix.isEmpty()) relative else "$prefix/$relative"
+                onProgress?.invoke("正在复制（${index + 1}/${names.size}）：$relative")
                 val properties = reader.text("stat -c '%s %Y' -- ${quote(absolute)}").trim().split(' ')
                 val length = properties[0].toLong()
                 val modified = properties[1].toLong() * 1000L
