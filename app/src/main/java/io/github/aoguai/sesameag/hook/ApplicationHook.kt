@@ -281,39 +281,18 @@ class ApplicationHook {
                         }
                         return@execute
                     }
-                    if (!io.github.aoguai.sesameag.util.CommandUtil.connectStorage(context)) {
-                        android.util.Log.w(TAG, "模块存储未就绪，请打开模块完成数据迁移")
+                    storageAttachContext = context
+                    storageAttachApplication = application
+                    storageAttachPackageName = packageName
+                    if (attachInitWithStorage(context, application, packageName)) {
                         return@execute
                     }
-                    if (runCatching { io.github.aoguai.sesameag.storage.StoreAccess.holdHostLock() }.onFailure {
-                            android.util.Log.e(TAG, "无法持有宿主存活锁，停止初始化", it)
-                        }.isFailure) return@execute
-                    init(Files.CONFIG_DIR)
-                    appContext = context
-                    mainHandler = Handler(Looper.getMainLooper())
-                    Log.init(context)
-                    ApplicationHookConstants.submitEntry("application_attach_init") {
-                        XposedEnv.runtimeIdentity = RuntimeIdentityGuard.trustedIdentity()
-                        ensureScheduler()
-                        application?.let { PageStructureSnapshotter.install(it) }
-                        RpcTrafficCapture.install(classLoader!!, context)
-                        OfficialRequestObserver.install(classLoader!!, context, ThreeHours::onSessionChanged)
-
-                        SecurityBodyHelper.init(classLoader!!)
-                        AlipayMiniMarkHelper.init(classLoader!!)
-                        LocationHelper.init(classLoader!!)
-                        AuthCodeHelper.init(classLoader!!)
-
-                        initVersionInfo(packageName)
-                        // Service 可能已在身份确认期间创建，补接被延后的初始化。
-                        if (service != null && (!init || pendingInit)) {
-                            ensureMainTask()
-                            dayCalendar = Calendar.getInstance()
-                            if (initHandler(pendingInitReason ?: "service_onCreate")) {
-                                init = true
-                            }
-                        }
-                    }
+                    // 模块 App 进程未启动时，HyperOS 会拦截宿主绑定 CommandService：
+                    // 身份校验已经通过，只是存储服务还不可用。保留该实例并定时重试绑定，
+                    // 模块进程起来后自动补完初始化，无需重启宿主进程。
+                    record(TAG, "⏳ 模块存储服务未就绪，启动 attach 自愈重试: process=$processName")
+                    android.util.Log.w(TAG, "模块存储服务未就绪，启动 attach 自愈重试: process=$processName")
+                    scheduleStorageAttachRetry()
                 }
                 result
             }
@@ -588,24 +567,6 @@ class ApplicationHook {
         }
     }
 
-    private fun initVersionInfo(packageName: String?) {
-        if (VersionHook.hasVersion()) {
-            alipayVersion = VersionHook.getCapturedVersion() ?: AlipayVersion("")
-            VersionHook.completeCapture(alipayVersion)
-            record(TAG, "📦 目标应用版本(Hook): $alipayVersion")
-        } else {
-            try {
-                val pInfo: PackageInfo = appContext!!.packageManager.getPackageInfo(packageName!!, 0)
-                alipayVersion = AlipayVersion(pInfo.versionName.toString())
-                if (!pInfo.versionName.isNullOrBlank()) {
-                    VersionHook.completeCapture(alipayVersion)
-                }
-            } catch (_: Exception) {
-                alipayVersion = AlipayVersion("")
-            }
-        }
-    }
-
     // --- 广播接收器 ---
     internal class AlipayBroadcastReceiver : BroadcastReceiver() {
         override fun onReceive(
@@ -638,6 +599,20 @@ class ApplicationHook {
         @get:JvmStatic
         @Volatile
         var appContext: Context? = null
+
+        // attach 阶段存储绑定的自愈状态：模块 App 进程未启动时 HyperOS 会拒绝宿主 bind，
+        // 保留已通过的身份校验并定时重试，模块进程起来后无需重启宿主即可补完初始化。
+        private val storageAttachRetryRunning = AtomicBoolean(false)
+        @Volatile
+        private var storageAttachCompleted = false
+        @Volatile
+        private var storageAttachContext: Context? = null
+        @Volatile
+        private var storageAttachApplication: Application? = null
+        @Volatile
+        private var storageAttachPackageName: String? = null
+        private const val STORAGE_ATTACH_RETRY_DELAY_MS = 5_000L
+        private const val STORAGE_ATTACH_RETRY_MAX_ATTEMPTS = 60
 
         private val isTaskRunning = AtomicBoolean(false)
 
@@ -699,6 +674,100 @@ class ApplicationHook {
 
         @Volatile
         private var pendingPersistentLaunchConfirmationAt: Long = 0L
+
+        /**
+         * attach 阶段中依赖模块存储服务的初始化，单独抽出以便自愈重试复用。
+         * 只有存储服务绑定成功后才发布 runtimeIdentity。
+         */
+        private suspend fun attachInitWithStorage(
+            context: Context,
+            application: Application?,
+            packageName: String?,
+        ): Boolean {
+            if (storageAttachCompleted || XposedEnv.runtimeIdentity != null) return true
+            if (!io.github.aoguai.sesameag.util.CommandUtil.connectStorage(context)) return false
+            if (runCatching { io.github.aoguai.sesameag.storage.StoreAccess.holdHostLock() }.onFailure {
+                    android.util.Log.e(TAG, "无法持有宿主存活锁，停止初始化", it)
+                }.isFailure) return false
+            init(Files.CONFIG_DIR)
+            appContext = context
+            mainHandler = Handler(Looper.getMainLooper())
+            Log.init(context)
+            ApplicationHookConstants.submitEntry("application_attach_init") {
+                XposedEnv.runtimeIdentity = RuntimeIdentityGuard.trustedIdentity()
+                ensureScheduler()
+                application?.let { PageStructureSnapshotter.install(it) }
+                RpcTrafficCapture.install(classLoader!!, context)
+                OfficialRequestObserver.install(classLoader!!, context, ThreeHours::onSessionChanged)
+
+                SecurityBodyHelper.init(classLoader!!)
+                AlipayMiniMarkHelper.init(classLoader!!)
+                LocationHelper.init(classLoader!!)
+                AuthCodeHelper.init(classLoader!!)
+
+                initVersionInfo(packageName)
+                // Service 可能已在身份确认期间创建，补接被延后的初始化。
+                if (service != null && (!init || pendingInit)) {
+                    ensureMainTask()
+                    dayCalendar = Calendar.getInstance()
+                    if (initHandler(pendingInitReason ?: "service_onCreate")) {
+                        init = true
+                    }
+                }
+            }
+            storageAttachCompleted = true
+            return true
+        }
+
+        /**
+         * 模块进程未启动时系统会拒绝宿主 bind，存储服务因此不可用。
+         * 按固定间隔重试绑定，模块 App 一旦存活，当前宿主进程即可自愈，无需重启支付宝。
+         * 每轮最多尝试 STORAGE_ATTACH_RETRY_MAX_ATTEMPTS 次；后续前台触发可再次续上。
+         */
+        private fun scheduleStorageAttachRetry() {
+            if (storageAttachCompleted || XposedEnv.runtimeIdentity != null) return
+            if (!storageAttachRetryRunning.compareAndSet(false, true)) return
+            execute(Dispatchers.IO) {
+                var attempt = 0
+                try {
+                    while (isActive && !storageAttachCompleted && XposedEnv.runtimeIdentity == null &&
+                        attempt < STORAGE_ATTACH_RETRY_MAX_ATTEMPTS
+                    ) {
+                        delay(STORAGE_ATTACH_RETRY_DELAY_MS)
+                        attempt++
+                        val context = storageAttachContext ?: break
+                        if (attachInitWithStorage(context, storageAttachApplication, storageAttachPackageName)) {
+                            record(TAG, "✅ 模块存储服务已恢复，attach 自愈成功 (attempt=$attempt)")
+                        android.util.Log.i(TAG, "模块存储服务已恢复，attach 自愈成功 (attempt=$attempt)")
+                            return@execute
+                        }
+                    }
+                    if (!storageAttachCompleted && XposedEnv.runtimeIdentity == null) {
+                        record(TAG, "⏳ 模块存储服务仍不可用，停止本轮自愈重试 (attempts=$attempt)")
+                    }
+                } finally {
+                    storageAttachRetryRunning.set(false)
+                }
+            }
+        }
+
+        private fun initVersionInfo(packageName: String?) {
+            if (VersionHook.hasVersion()) {
+                alipayVersion = VersionHook.getCapturedVersion() ?: AlipayVersion("")
+                VersionHook.completeCapture(alipayVersion)
+                record(TAG, "📦 目标应用版本(Hook): $alipayVersion")
+            } else {
+                try {
+                    val pInfo: PackageInfo = appContext!!.packageManager.getPackageInfo(packageName!!, 0)
+                    alipayVersion = AlipayVersion(pInfo.versionName.toString())
+                    if (!pInfo.versionName.isNullOrBlank()) {
+                        VersionHook.completeCapture(alipayVersion)
+                    }
+                } catch (_: Exception) {
+                    alipayVersion = AlipayVersion("")
+                }
+            }
+        }
 
         private fun ensureMainTask() {
             if (mainTask == null) {
@@ -1251,9 +1320,23 @@ class ApplicationHook {
                     record(TAG, "⏳ Service 未就绪，延后初始化: $reason")
                     return false
                 }
-                if (!RuntimeIdentityGuard.isTrustedForExecution() || XposedEnv.runtimeIdentity == null) {
+                if (!RuntimeIdentityGuard.isTrustedForExecution()) {
                     record(TAG, "instance_rejected: ${RuntimeIdentityGuard.lastReasonCode() ?: "identity_not_verified"}")
                     Log.w(TAG, "instance_rejected: ${RuntimeIdentityGuard.lastReasonCode() ?: "identity_not_verified"}")
+                    return false
+                }
+                if (XposedEnv.runtimeIdentity == null) {
+                    // attach 阶段因模块进程未启动而绑定存储失败时，身份校验其实已经通过；
+                    // 不要按 identity_not_verified 丢弃实例，改为继续等待存储绑定自愈。
+                    pendingInit = true
+                    pendingInitReason = reason
+                    if (storageAttachContext != null) {
+                        scheduleStorageAttachRetry()
+                        record(TAG, "⏳ 模块存储服务未就绪，延后初始化并安排自愈重试: $reason")
+                    } else {
+                        record(TAG, "instance_rejected: storage_context_missing")
+                        Log.w(TAG, "instance_rejected: storage_context_missing")
+                    }
                     return false
                 }
 
