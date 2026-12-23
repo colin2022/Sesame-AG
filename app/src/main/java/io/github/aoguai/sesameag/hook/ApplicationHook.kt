@@ -266,7 +266,7 @@ class ApplicationHook {
                 val result = chain.proceed()
                 val context = chain.args[0] as? Context ?: return@intercept result
                 val application = chain.getThisObject() as? Application
-                // 身份确认包含跨进程绑定，不能在宿主启动线程等待。
+                // 身份确认包含挂起的串行校验，不能在宿主启动线程等待。
                 execute(Dispatchers.IO) {
                     val identityDecision = RuntimeIdentityGuard.verifyApplicationAttach(context)
                     if (!identityDecision.accepted) {
@@ -274,41 +274,25 @@ class ApplicationHook {
                         val message = "instance_rejected: $reasonCode process=$processName process_role=main"
                         logFrameworkWarning(message)
                         android.util.Log.w(TAG, message)
-                        return@execute
-                    }
-                    if (!io.github.aoguai.sesameag.util.CommandUtil.connectStorage(context)) {
-                        android.util.Log.w(TAG, "模块存储连接失败，停止宿主主进程初始化")
-                        return@execute
-                    }
-                    if (runCatching { io.github.aoguai.sesameag.storage.StoreAccess.holdHostLock() }.onFailure {
-                            android.util.Log.e(TAG, "无法持有宿主存活锁，停止初始化", it)
-                        }.isFailure) return@execute
-                    init(Files.CONFIG_DIR)
-                    appContext = context
-                    mainHandler = Handler(Looper.getMainLooper())
-                    Log.init(context)
-                    ApplicationHookConstants.submitEntry("application_attach_init") {
-                        XposedEnv.runtimeIdentity = RuntimeIdentityGuard.trustedIdentity()
-                        ensureScheduler()
-                        application?.let { PageStructureSnapshotter.install(it) }
-                        RpcTrafficCapture.install(classLoader!!, context)
-                        OfficialRequestObserver.install(classLoader!!, context, ThreeHours::onSessionChanged)
-
-                        SecurityBodyHelper.init(classLoader!!)
-                        AlipayMiniMarkHelper.init(classLoader!!)
-                        LocationHelper.init(classLoader!!)
-                        AuthCodeHelper.init(classLoader!!)
-
-                        initVersionInfo(packageName)
-                        // Service 可能已在身份确认期间创建，补接被延后的初始化。
-                        if (service != null && (!init || pendingInit)) {
-                            ensureMainTask()
-                            dayCalendar = Calendar.getInstance()
-                            if (initHandler(pendingInitReason ?: "service_onCreate")) {
-                                init = true
-                            }
+                        RuntimeIdentityGuard.lastModuleUidDetail()?.let { detail ->
+                            val uidDetail = "identity_uid_detail: $detail reason=$reasonCode"
+                            logFrameworkWarning(uidDetail)
+                            android.util.Log.w(TAG, uidDetail)
                         }
+                        return@execute
                     }
+                    storageAttachContext = context
+                    storageAttachApplication = application
+                    storageAttachPackageName = packageName
+                    if (attachInitWithStorage(context, application, packageName)) {
+                        return@execute
+                    }
+                    // 模块 App 进程未启动时，HyperOS 会拦截宿主绑定 CommandService：
+                    // 身份校验已经通过，只是存储服务还不可用。保留该实例并定时重试绑定，
+                    // 模块进程起来后自动补完初始化，无需重启宿主进程。
+                    record(TAG, "⏳ 模块存储服务未就绪，启动 attach 自愈重试: process=$processName")
+                    android.util.Log.w(TAG, "模块存储服务未就绪，启动 attach 自愈重试: process=$processName")
+                    scheduleStorageAttachRetry()
                 }
                 result
             }
@@ -583,24 +567,6 @@ class ApplicationHook {
         }
     }
 
-    private fun initVersionInfo(packageName: String?) {
-        if (VersionHook.hasVersion()) {
-            alipayVersion = VersionHook.getCapturedVersion() ?: AlipayVersion("")
-            VersionHook.completeCapture(alipayVersion)
-            record(TAG, "📦 目标应用版本(Hook): $alipayVersion")
-        } else {
-            try {
-                val pInfo: PackageInfo = appContext!!.packageManager.getPackageInfo(packageName!!, 0)
-                alipayVersion = AlipayVersion(pInfo.versionName.toString())
-                if (!pInfo.versionName.isNullOrBlank()) {
-                    VersionHook.completeCapture(alipayVersion)
-                }
-            } catch (_: Exception) {
-                alipayVersion = AlipayVersion("")
-            }
-        }
-    }
-
     // --- 广播接收器 ---
     internal class AlipayBroadcastReceiver : BroadcastReceiver() {
         override fun onReceive(
@@ -633,6 +599,20 @@ class ApplicationHook {
         @get:JvmStatic
         @Volatile
         var appContext: Context? = null
+
+        // attach 阶段存储绑定的自愈状态：模块 App 进程未启动时 HyperOS 会拒绝宿主 bind，
+        // 保留已通过的身份校验并定时重试，模块进程起来后无需重启宿主即可补完初始化。
+        private val storageAttachRetryRunning = AtomicBoolean(false)
+        @Volatile
+        private var storageAttachCompleted = false
+        @Volatile
+        private var storageAttachContext: Context? = null
+        @Volatile
+        private var storageAttachApplication: Application? = null
+        @Volatile
+        private var storageAttachPackageName: String? = null
+        private const val STORAGE_ATTACH_RETRY_DELAY_MS = 5_000L
+        private const val STORAGE_ATTACH_RETRY_MAX_ATTEMPTS = 60
 
         private val isTaskRunning = AtomicBoolean(false)
 
@@ -694,6 +674,100 @@ class ApplicationHook {
 
         @Volatile
         private var pendingPersistentLaunchConfirmationAt: Long = 0L
+
+        /**
+         * attach 阶段中依赖模块存储服务的初始化，单独抽出以便自愈重试复用。
+         * 只有存储服务绑定成功后才发布 runtimeIdentity。
+         */
+        private suspend fun attachInitWithStorage(
+            context: Context,
+            application: Application?,
+            packageName: String?,
+        ): Boolean {
+            if (storageAttachCompleted || XposedEnv.runtimeIdentity != null) return true
+            if (!io.github.aoguai.sesameag.util.CommandUtil.connectStorage(context)) return false
+            if (runCatching { io.github.aoguai.sesameag.storage.StoreAccess.holdHostLock() }.onFailure {
+                    android.util.Log.e(TAG, "无法持有宿主存活锁，停止初始化", it)
+                }.isFailure) return false
+            init(Files.CONFIG_DIR)
+            appContext = context
+            mainHandler = Handler(Looper.getMainLooper())
+            Log.init(context)
+            ApplicationHookConstants.submitEntry("application_attach_init") {
+                XposedEnv.runtimeIdentity = RuntimeIdentityGuard.trustedIdentity()
+                ensureScheduler()
+                application?.let { PageStructureSnapshotter.install(it) }
+                RpcTrafficCapture.install(classLoader!!, context)
+                OfficialRequestObserver.install(classLoader!!, context, ThreeHours::onSessionChanged)
+
+                SecurityBodyHelper.init(classLoader!!)
+                AlipayMiniMarkHelper.init(classLoader!!)
+                LocationHelper.init(classLoader!!)
+                AuthCodeHelper.init(classLoader!!)
+
+                initVersionInfo(packageName)
+                // Service 可能已在身份确认期间创建，补接被延后的初始化。
+                if (service != null && (!init || pendingInit)) {
+                    ensureMainTask()
+                    dayCalendar = Calendar.getInstance()
+                    if (initHandler(pendingInitReason ?: "service_onCreate")) {
+                        init = true
+                    }
+                }
+            }
+            storageAttachCompleted = true
+            return true
+        }
+
+        /**
+         * 模块进程未启动时系统会拒绝宿主 bind，存储服务因此不可用。
+         * 按固定间隔重试绑定，模块 App 一旦存活，当前宿主进程即可自愈，无需重启支付宝。
+         * 每轮最多尝试 STORAGE_ATTACH_RETRY_MAX_ATTEMPTS 次；后续前台触发可再次续上。
+         */
+        private fun scheduleStorageAttachRetry() {
+            if (storageAttachCompleted || XposedEnv.runtimeIdentity != null) return
+            if (!storageAttachRetryRunning.compareAndSet(false, true)) return
+            execute(Dispatchers.IO) {
+                var attempt = 0
+                try {
+                    while (isActive && !storageAttachCompleted && XposedEnv.runtimeIdentity == null &&
+                        attempt < STORAGE_ATTACH_RETRY_MAX_ATTEMPTS
+                    ) {
+                        delay(STORAGE_ATTACH_RETRY_DELAY_MS)
+                        attempt++
+                        val context = storageAttachContext ?: break
+                        if (attachInitWithStorage(context, storageAttachApplication, storageAttachPackageName)) {
+                            record(TAG, "✅ 模块存储服务已恢复，attach 自愈成功 (attempt=$attempt)")
+                        android.util.Log.i(TAG, "模块存储服务已恢复，attach 自愈成功 (attempt=$attempt)")
+                            return@execute
+                        }
+                    }
+                    if (!storageAttachCompleted && XposedEnv.runtimeIdentity == null) {
+                        record(TAG, "⏳ 模块存储服务仍不可用，停止本轮自愈重试 (attempts=$attempt)")
+                    }
+                } finally {
+                    storageAttachRetryRunning.set(false)
+                }
+            }
+        }
+
+        private fun initVersionInfo(packageName: String?) {
+            if (VersionHook.hasVersion()) {
+                alipayVersion = VersionHook.getCapturedVersion() ?: AlipayVersion("")
+                VersionHook.completeCapture(alipayVersion)
+                record(TAG, "📦 目标应用版本(Hook): $alipayVersion")
+            } else {
+                try {
+                    val pInfo: PackageInfo = appContext!!.packageManager.getPackageInfo(packageName!!, 0)
+                    alipayVersion = AlipayVersion(pInfo.versionName.toString())
+                    if (!pInfo.versionName.isNullOrBlank()) {
+                        VersionHook.completeCapture(alipayVersion)
+                    }
+                } catch (_: Exception) {
+                    alipayVersion = AlipayVersion("")
+                }
+            }
+        }
 
         private fun ensureMainTask() {
             if (mainTask == null) {
@@ -884,6 +958,15 @@ class ApplicationHook {
          */
         private const val FRIEND_CENTER_FIRST_SYNC_DEFER_MS: Long = 30_000L
         private val MIN_SUPPORTED_RPC_VERSION = AlipayVersion("10.3.96.8100")
+
+        /**
+         * The debug HTTP port is device-global, so a primary instance and a clone running in another
+         * Android user would otherwise contend for the same port.
+         */
+        private const val DEBUG_SERVER_BASE_PORT: Int = 8080
+
+        private fun debugServerPort(): Int =
+            DEBUG_SERVER_BASE_PORT + (RuntimeIdentityGuard.targetAndroidUserId() ?: 0).coerceIn(0, 999)
 
         private fun ensureRpcVersionSupported(): Boolean {
             val currentVersion = alipayVersion
@@ -1242,9 +1325,23 @@ class ApplicationHook {
                     record(TAG, "⏳ Service 未就绪，延后初始化: $reason")
                     return false
                 }
-                if (!RuntimeIdentityGuard.isTrustedForExecution() || XposedEnv.runtimeIdentity == null) {
+                if (!RuntimeIdentityGuard.isTrustedForExecution()) {
                     record(TAG, "instance_rejected: ${RuntimeIdentityGuard.lastReasonCode() ?: "identity_not_verified"}")
                     Log.w(TAG, "instance_rejected: ${RuntimeIdentityGuard.lastReasonCode() ?: "identity_not_verified"}")
+                    return false
+                }
+                if (XposedEnv.runtimeIdentity == null) {
+                    // attach 阶段因模块进程未启动而绑定存储失败时，身份校验其实已经通过；
+                    // 不要按 identity_not_verified 丢弃实例，改为继续等待存储绑定自愈。
+                    pendingInit = true
+                    pendingInitReason = reason
+                    if (storageAttachContext != null) {
+                        scheduleStorageAttachRetry()
+                        record(TAG, "⏳ 模块存储服务未就绪，延后初始化并安排自愈重试: $reason")
+                    } else {
+                        record(TAG, "instance_rejected: storage_context_missing")
+                        Log.w(TAG, "instance_rejected: storage_context_missing")
+                    }
                     return false
                 }
 
@@ -1411,7 +1508,7 @@ class ApplicationHook {
                 // 仅在用户开启“抓包调试模式”时启动调试 HTTP 服务（release 也可用）
                 try {
                     if (debugMode.value == true) {
-                        startIfNeeded(8080, "ET3vB^#td87sQqKaY*eMUJXP", processName, General.PACKAGE_NAME)
+                        startIfNeeded(debugServerPort(), "ET3vB^#td87sQqKaY*eMUJXP", processName, General.PACKAGE_NAME)
                     } else {
                         io.github.aoguai.sesameag.hook.server.ModuleHttpServerManager
                             .stop()
@@ -1592,16 +1689,10 @@ class ApplicationHook {
             record(TAG, "⏳ 正在检查执行权限，暂不启动工作流: $reason")
             execute {
                 try {
-                    val context = appContext ?: return@execute
-                    val executorStatus = CommandUtil.awaitServiceStatus(context)
-                    if (executorStatus is CommandUtil.ServiceStatus.Loading ||
-                        executorStatus is CommandUtil.ServiceStatus.Error
-                    ) {
-                        record(TAG, "⏳ 执行权限服务尚未就绪，保留待初始化状态: $reason")
-                        return@execute
-                    }
+                    // 命令服务只服务于界面探针与诊断读日志，业务任务全部走宿主 RPC。模块进程未启动时
+                    // 绑定服务会被系统拦截，所以这里只读取当前状态用于记录，不再等待或绑定执行器。
+                    val executorStatus = CommandUtil.serviceStatus.value
                     val granted = WorkflowRootGuard.hasRoot(forceRefresh = true, reason = reason) &&
-                        executorStatus is CommandUtil.ServiceStatus.Active &&
                         WorkflowRootGuard.isExecutionAllowed()
                     if (!granted) {
                         Log.w(TAG, "execution_prerequisites_missing: trigger=$reason executor=${executorStatus.javaClass.simpleName} " +
@@ -1610,6 +1701,9 @@ class ApplicationHook {
                         ApplicationHookConstants.clearPendingTriggers("root_denied")
                         AccountSessionCoordinator.refreshWorkflowState(appContext, "root_denied")
                         return@execute
+                    }
+                    if (!WorkflowRootGuard.isExecutorReady()) {
+                        record(TAG, "ℹ️ 命令服务未就绪（${executorStatus.javaClass.simpleName}），以降级模式继续: $reason")
                     }
 
                     ApplicationHookConstants.submitEntry("execution_permission_ready") {
@@ -1649,6 +1743,22 @@ class ApplicationHook {
             val message = "必需权限或使用协议未就绪，已禁止工作流"
             record(TAG, "⛔ $message")
             Log.w(TAG, "execution_prerequisites_missing: legalAccepted=$legalAccepted account=${currentUid?.let(AccountSlotRegistry::shortHash) ?: "unknown"}")
+            // The marker is bound to one module version and lives in one account of one Android
+            // user, so a reinstall, an account switch and "never accepted" all report the same
+            // legalAccepted=false. Print what was actually read to keep them distinguishable.
+            val loadedUser = Config.loadedUserIdRaw()
+            val acceptedVersion = Config.legalAcceptedVersionRaw()?.trim().orEmpty()
+            val configFile =
+                loadedUser?.takeIf { it.isNotBlank() }
+                    ?.let { Files.getConfigV2File(it) }
+                    ?: Files.getDefaultConfigV2File()
+            record(
+                TAG,
+                "legal_gate_detail: androidUser=${RuntimeIdentityGuard.targetAndroidUserId()} " +
+                    "account=${loadedUser?.takeIf { it.isNotBlank() } ?: "<none>"} " +
+                    "file=${configFile.absolutePath} " +
+                    "found=${acceptedVersion.ifEmpty { "<empty>" }} expected=${BuildConfig.VERSION_NAME}",
+            )
             updateRunningStatus(message)
             ApplicationHookConstants.clearPendingTriggers("execution_prerequisites_missing")
             AccountSessionCoordinator.refreshWorkflowState(appContext, "execution_prerequisites_missing", legalAccepted = legalAccepted)

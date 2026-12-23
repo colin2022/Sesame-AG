@@ -46,6 +46,7 @@ class CommandService : Service() {
     companion object {
         private const val TAG = "CommandService"
         private const val NOTIFICATION_ID = 1001
+        private const val ANDROID_PER_USER_RANGE = 100_000
 
         // 统一 ID 和 名称
         private const val CHANNEL_ID = "SesameCommandService"
@@ -225,7 +226,7 @@ class CommandService : Service() {
 
         override fun verifyRuntimeIdentity(expectedModuleUid: Int, expectedModuleSourceDir: String?): Boolean {
             val callerUid = enforceTrustedCaller()
-            if (expectedModuleUid !in 0 until 100_000 || expectedModuleSourceDir.isNullOrBlank()) return false
+            if (expectedModuleUid < 0 || expectedModuleSourceDir.isNullOrBlank()) return false
             val identity = Binder.clearCallingIdentity()
             return try {
                 @Suppress("DEPRECATION")
@@ -240,13 +241,13 @@ class CommandService : Service() {
                     applicationInfo.uid == Process.myUid() &&
                     moduleApk != null && moduleApk.isFile && moduleApk == contextApk &&
                     targetApk != null && targetApk.isFile && targetApk != moduleApk &&
-                    moduleInfo.uid != targetInfo.uid &&
+                    appId(moduleInfo.uid) != appId(targetInfo.uid) &&
                     moduleInfo.packageName == General.MODULE_PACKAGE_NAME &&
                     moduleInfo.uid == Process.myUid() &&
-                    moduleInfo.uid == expectedModuleUid &&
+                    appId(moduleInfo.uid) == appId(expectedModuleUid) &&
                     moduleInfo.sourceDir == expectedModuleSourceDir &&
                     targetInfo.packageName == General.PACKAGE_NAME &&
-                    targetInfo.uid in 0 until 100_000 &&
+                    androidUser(targetInfo.uid) == androidUser(Process.myUid()) &&
                     callerUid == targetInfo.uid &&
                     !targetInfo.sourceDir.isNullOrBlank()
                 if (!accepted) {
@@ -314,20 +315,29 @@ class CommandService : Service() {
         }
     }
 
+    /** Android user of a uid; Android reserves 100000 uids per user. */
+    private fun androidUser(uid: Int): Int = if (uid >= 0) uid / ANDROID_PER_USER_RANGE else -1
+
+    /** Application id without the Android user prefix. */
+    private fun appId(uid: Int): Int = if (uid >= 0) uid % ANDROID_PER_USER_RANGE else -1
+
     /** 在切换协程或清除 Binder 身份前校验调用者，避免转借执行器权限。 */
     private fun enforceTrustedCaller(): Int {
         val callerUid = Binder.getCallingUid()
-        if (Process.myUid() !in 0 until 100_000 ||
-            packageName != General.MODULE_PACKAGE_NAME || applicationInfo.uid != Process.myUid()
+        val moduleUid = Process.myUid()
+        // 任一 Android 用户下的模块实例都可信：分身里 myUid 是 99910580，不是主用户的 10580。
+        if (moduleUid < 0 ||
+            packageName != General.MODULE_PACKAGE_NAME || applicationInfo.uid != moduleUid
         ) {
             throw SecurityException("Untrusted command service instance")
         }
-        if (callerUid == Process.myUid()) return callerUid
+        if (callerUid == moduleUid) return callerUid
         val identity = Binder.clearCallingIdentity()
         try {
             @Suppress("DEPRECATION")
             val target = packageManager.getApplicationInfo(General.PACKAGE_NAME, 0)
-            if (callerUid != target.uid || target.uid !in 0 until 100_000 ||
+            // 调用者必须是同一 Android 用户下安装的目标应用；PackageManager 按服务所在用户返回 uid。
+            if (callerUid != target.uid || androidUser(callerUid) != androidUser(moduleUid) ||
                 target.packageName != General.PACKAGE_NAME || target.sourceDir.isNullOrBlank()
             ) {
                 throw SecurityException("Untrusted command service caller")
